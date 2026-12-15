@@ -40,11 +40,20 @@
         <div id="grid" hidden></div>
         <div id="flash"></div>
       </div>
+      <button id="ev" class="rot" hidden aria-label="밝기 초기화">
+        <svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="4.2" fill="currentColor"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></svg>
+        <span id="ev-value">0.0</span>
+      </button>
       <div id="message" hidden>
         <p id="message-text"></p>
         <button id="btn-start" class="primary">다시 시도</button>
       </div>
     </main>
+
+    <button id="qr-chip" hidden>
+      <span class="qr-kind">QR</span>
+      <span id="qr-text"></span>
+    </button>
 
     <div id="zoombar"></div>
 
@@ -103,6 +112,20 @@
     </div>
   </section>
 
+  <!-- QR 코드 내용 -->
+  <section id="qr-sheet" class="sheet" hidden>
+    <header class="sheet-head">
+      <span></span>
+      <h2 id="qr-title">QR 코드</h2>
+      <button class="link" data-close="qr-sheet">닫기</button>
+    </header>
+    <div class="form">
+      <dl id="qr-fields"></dl>
+      <pre id="qr-raw"></pre>
+      <div id="qr-actions"></div>
+    </div>
+  </section>
+
   <!-- 설정 -->
   <section id="settings" class="sheet" hidden>
     <header class="sheet-head">
@@ -145,6 +168,8 @@
       <h3>화면 · 소리</h3>
       <label class="row"><span>격자</span><input type="checkbox" id="set-grid"></label>
       <label class="row"><span>셔터음</span><input type="checkbox" id="set-sound"></label>
+      <label class="row"><span>QR 코드 인식</span><input type="checkbox" id="set-qr"></label>
+      <p class="muted small">사진 모드에서 QR 코드를 비추면 아래에 노란 버튼이 뜹니다. 누르면 링크를 열거나 내용을 복사할 수 있습니다.</p>
 
       <h3>도움말</h3>
       <ul class="help">
@@ -152,6 +177,7 @@
         <li>카메라 권한을 매번 묻지 않게 하려면: 설정 앱 → 앱 → Safari → 카메라(와 마이크) → <b>허용</b>. 웹페이지는 이 창을 스스로 없앨 수 없어서 iOS 설정에서 바꿔야 합니다.</li>
         <li>찍은 사진은 이 웹앱 안에 임시로 보관됩니다. 왼쪽 아래 미리보기를 눌러 <b>사진 앱에 저장</b>하세요.</li>
         <li>1×, 2×는 초광각 카메라를 디지털로 확대한 것입니다. 두 손가락으로 확대/축소할 수 있습니다.</li>
+        <li><b>밝기</b>: 화면을 한 손가락으로 위로 밀면 밝게, 아래로 밀면 어둡게 됩니다. 위쪽의 ☀︎ 숫자를 누르면 원래대로 돌아갑니다.</li>
         <li>가로 사진을 찍으려면 제어 센터에서 <b>화면 세로 고정</b>을 끄세요.</li>
       </ul>
 
