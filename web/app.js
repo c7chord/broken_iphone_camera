@@ -64,6 +64,16 @@ const els = {
   canvas: $('#capture-canvas'),
   tip: $('#tip'),
   tipClose: $('#tip-close'),
+  ev: $('#ev'),
+  evValue: $('#ev-value'),
+  qrChip: $('#qr-chip'),
+  qrText: $('#qr-text'),
+  qrSheet: $('#qr-sheet'),
+  qrTitle: $('#qr-title'),
+  qrFields: $('#qr-fields'),
+  qrRaw: $('#qr-raw'),
+  qrActions: $('#qr-actions'),
+  setQr: $('#set-qr'),
 };
 
 // ---------------------------------------------------------------- 설정
@@ -81,7 +91,7 @@ function loadSettings() {
 const SETTINGS_VERSION = 3;
 
 const settings = Object.assign(
-  { backDeviceId: null, backLabel: null, photoRes: 'max', videoRes: '4k', grid: false, sound: true, autoSave: true, sharpen: true, aspect: '4:3' },
+  { backDeviceId: null, backLabel: null, photoRes: 'max', videoRes: '4k', grid: false, sound: true, autoSave: true, sharpen: true, aspect: '4:3', qr: true },
   loadSettings()
 );
 if (!settings.version || settings.version < 2) {
@@ -132,6 +142,8 @@ const state = {
   swFactor: 1,
   torch: false,
   torchSupported: false,
+  ev: 0,             // 밝기 보정 (EV, -3 ~ +3)
+  hwExposure: null,  // 카메라가 exposureCompensation 을 지원하면 { min, max, step }
   zoomLocked: false,
   recorder: null,
   recChunks: [],
@@ -437,10 +449,14 @@ async function startCamera() {
     if (!state.torchSupported) state.torch = false;
     updateTorchButton();
 
+    const ec = caps && caps.exposureCompensation;
+    state.hwExposure = ec && ec.max > ec.min ? { min: ec.min, max: ec.max, step: ec.step || 0.1 } : null;
+
     layoutStage();
     setZoom(state.desired[state.facing] || 1);
-    // 카메라를 다시 열면 플래시가 꺼지므로 켜 둔 상태였다면 다시 켠다 (하드웨어 줌이면 setZoom 에서 함께 적용됨)
-    if (state.torch && !state.hwZoom) syncTrackConstraints();
+    applyEv();
+    // 카메라를 다시 열면 플래시·밝기가 초기화되므로 다시 적용한다 (하드웨어 줌이면 setZoom 에서 함께 적용됨)
+    if (!state.hwZoom && (state.torch || (state.hwExposure && state.ev))) syncTrackConstraints();
     updateFormatInfo();
     maybeShowPermissionTip();
   } catch (e) {
@@ -658,6 +674,7 @@ function syncTrackConstraints() {
       const adv = {};
       if (state.hwZoom && state.hwZoomValue != null) adv.zoom = state.hwZoomValue;
       if (state.torchSupported) adv.torch = state.torch;
+      if (state.hwExposure) adv.exposureCompensation = hwEvValue();
       const constraints = Object.assign({}, state.videoConstraints);
       if (Object.keys(adv).length) constraints.advanced = [adv];
       try {
@@ -770,6 +787,135 @@ els.stage.addEventListener('touchend', (e) => {
   if (e.touches.length < 2) pinch = null;
 });
 
+// ---------------------------------------------------------------- 밝기 (EV)
+//
+// 네이티브 앱처럼 화면을 한 손가락으로 위/아래로 밀어서 밝기를 조절한다. (120px 당 1EV)
+// - 카메라가 exposureCompensation 을 지원하면 하드웨어 노출 보정
+// - 아니면(iOS Safari 대부분) 미리보기·사진·동영상에 같은 밝기 배율을 곱한다
+
+const EV_MIN = -3;
+const EV_MAX = 3;
+const EV_PER_PX = 1 / 120;
+
+function hwEvValue() {
+  const hw = state.hwExposure;
+  if (!hw) return 0;
+  const step = hw.step > 0 ? hw.step : 0.1;
+  const v = Math.round(state.ev / step) * step;
+  return Math.min(Math.max(v, hw.min), hw.max);
+}
+
+/** 소프트웨어 보정 배율. sRGB 값에 곱하므로 1EV ≈ ×1.37 (감마 2.2) */
+function swGain() {
+  if (state.hwExposure || Math.abs(state.ev) < 0.05) return 1;
+  return Math.pow(2, state.ev / 2.2);
+}
+
+function evText(v) {
+  const r = Math.round(v * 10) / 10;
+  if (Math.abs(r) < 0.05) return '0.0';
+  return (r > 0 ? '+' : '−') + Math.abs(r).toFixed(1);
+}
+
+function applyEv() {
+  const g = swGain();
+  els.video.style.filter = g === 1 ? '' : `brightness(${g.toFixed(3)})`;
+  updateEvIndicator();
+}
+
+let evHideTimer = null;
+
+function updateEvIndicator(dragging) {
+  const zero = Math.abs(state.ev) < 0.05;
+  els.evValue.textContent = evText(state.ev);
+  els.ev.classList.toggle('zero', zero);
+  clearTimeout(evHideTimer);
+  if (dragging || !zero) {
+    els.ev.hidden = false;
+  } else {
+    evHideTimer = setTimeout(() => { els.ev.hidden = true; }, 700);
+  }
+}
+
+function setEv(value, dragging) {
+  const v = Math.round(Math.min(Math.max(value, EV_MIN), EV_MAX) * 10) / 10;
+  const changed = v !== state.ev;
+  state.ev = v;
+  if (changed) {
+    if (state.hwExposure) syncTrackConstraints();
+    applyEv();
+  }
+  updateEvIndicator(dragging);
+}
+
+let evDrag = null;
+
+els.stage.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1 && !pinch) {
+    const t = e.touches[0];
+    evDrag = { x: t.clientX, y: t.clientY, ev: state.ev, active: false };
+  } else {
+    // 두 손가락이면 확대/축소만
+    if (evDrag && evDrag.active) updateEvIndicator(false);
+    evDrag = null;
+  }
+}, { passive: true });
+
+els.stage.addEventListener('touchmove', (e) => {
+  if (!evDrag || e.touches.length !== 1) return;
+  e.preventDefault(); // 첫 움직임부터 막아야 브라우저가 스크롤로 가져가지 않는다
+  const t = e.touches[0];
+  const dy = t.clientY - evDrag.y;
+  const dx = t.clientX - evDrag.x;
+  if (!evDrag.active) {
+    // 세로로 충분히 움직였을 때만 시작 (가볍게 탭한 것과 구분)
+    if (Math.abs(dy) < 10 || Math.abs(dy) < Math.abs(dx)) return;
+    evDrag.active = true;
+    evDrag.y = t.clientY;
+    return;
+  }
+  e.preventDefault();
+  setEv(evDrag.ev - (t.clientY - evDrag.y) * EV_PER_PX, true);
+}, { passive: false });
+
+els.stage.addEventListener('touchend', (e) => {
+  if (evDrag && e.touches.length === 0) {
+    if (evDrag.active) updateEvIndicator(false);
+    evDrag = null;
+  }
+});
+
+els.ev.addEventListener('click', () => setEv(0));
+
+/** 소프트웨어 밝기 보정을 캔버스에 적용한다 (표를 써서 빠르게) */
+function applyGainToCanvas(ctx, w, h, gain) {
+  if (gain === 1) return;
+  const lut = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) lut[i] = i * gain;
+  const img = ctx.getImageData(0, 0, w, h);
+  const px = img.data;
+  for (let i = 0; i < px.length; i += 4) {
+    px[i] = lut[px[i]];
+    px[i + 1] = lut[px[i + 1]];
+    px[i + 2] = lut[px[i + 2]];
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/** ctx.filter 를 지원하면 (Safari 18+) 그리기 단계에서 밝기를 적용한다 */
+function canvasFilterSupported() {
+  if (canvasFilterSupported.v === undefined) {
+    try {
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.filter = 'brightness(1.5)';
+      canvasFilterSupported.v = ctx.filter === 'brightness(1.5)';
+    } catch (_) {
+      canvasFilterSupported.v = false;
+    }
+  }
+  return canvasFilterSupported.v;
+}
+
 // 페이지 자체 확대 방지
 document.addEventListener('gesturestart', (e) => e.preventDefault());
 document.addEventListener('dblclick', (e) => e.preventDefault(), { passive: false });
@@ -782,7 +928,12 @@ function makeThumb(source, sx, sy, sw, sh) {
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(sw * scale));
   c.height = Math.max(1, Math.round(sh * scale));
-  c.getContext('2d').drawImage(source, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  const ctx = c.getContext('2d');
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  // 동영상 썸네일은 원본 프레임에서 뜨므로 밝기 보정을 여기서 적용 (사진은 이미 적용된 캔버스에서 뜸)
+  if (source === els.video) {
+    try { applyGainToCanvas(ctx, c.width, c.height, swGain()); } catch (_) { /* 무시 */ }
+  }
   return c.toDataURL('image/jpeg', 0.7);
 }
 
@@ -850,6 +1001,7 @@ function renderPhoto(c) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(v, r.sx, r.sy, r.cw, r.ch, 0, 0, ow, oh);
+  try { applyGainToCanvas(ctx, ow, oh, swGain()); } catch (_) { /* 메모리 부족 등: 보정 없이 저장 */ }
   if (settings.sharpen) {
     try { sharpen(ctx, ow, oh, upscaled ? 0.45 : 0.2); } catch (_) { /* 메모리 부족 등: 보정 없이 저장 */ }
   }
@@ -925,9 +1077,15 @@ function startRecording() {
   const thumb = makeThumb(v, startRect.sx, startRect.sy, startRect.cw, startRect.ch);
   const startedAt = Date.now();
 
-  if (!state.hwZoom) {
-    if (state.swFactor > 1.001) {
-      // 소프트웨어 줌: 잘라낸 화면을 캔버스에 그려서 녹화 (녹화 중에도 확대/축소 가능)
+  // 소프트웨어 밝기 보정은 캔버스(ctx.filter)를 거쳐야 녹화에 들어간다
+  const evNeedsCanvas = swGain() !== 1 && canvasFilterSupported();
+  if (swGain() !== 1 && !evNeedsCanvas) {
+    showToast('이 iOS 버전은 녹화에 밝기 보정을 넣을 수 없어 원래 밝기로 녹화합니다.');
+  }
+
+  if (!state.hwZoom || evNeedsCanvas) {
+    if (state.swFactor > 1.001 || evNeedsCanvas) {
+      // 소프트웨어 줌/밝기: 잘라낸 화면을 캔버스에 그려서 녹화 (녹화 중에도 확대/축소·밝기 조절 가능)
       const { bw: w, bh: h } = baseRect();
       const scale = Math.min(1, 1920 / Math.max(w, h));
       const c = document.createElement('canvas');
@@ -937,6 +1095,10 @@ function startRecording() {
       ctx.imageSmoothingQuality = 'high';
       const draw = () => {
         const r = cropRect();
+        if (evNeedsCanvas) {
+          const g = swGain();
+          ctx.filter = g === 1 ? 'none' : `brightness(${g.toFixed(3)})`;
+        }
         ctx.drawImage(v, r.sx, r.sy, r.cw, r.ch, 0, 0, c.width, c.height);
         state.recLoop = requestAnimationFrame(draw);
       };
@@ -1269,6 +1431,7 @@ function syncSettingsForm() {
   els.setSound.checked = settings.sound;
   els.setAutoSave.checked = settings.autoSave;
   els.setSharpen.checked = settings.sharpen;
+  els.setQr.checked = settings.qr;
   els.grid.hidden = !settings.grid;
 }
 
@@ -1316,6 +1479,12 @@ els.setAutoSave.addEventListener('change', () => {
   saveSettings();
 });
 
+els.setQr.addEventListener('change', () => {
+  settings.qr = els.setQr.checked;
+  saveSettings();
+  if (!settings.qr) hideQrChip();
+});
+
 els.setSound.addEventListener('change', () => {
   settings.sound = els.setSound.checked;
   saveSettings();
@@ -1360,13 +1529,15 @@ function diagnostics() {
       const caps = state.track.getCapabilities ? state.track.getCapabilities() : null;
       if (caps) {
         const pick = {};
-        ['width', 'height', 'frameRate', 'zoom', 'facingMode', 'torch'].forEach((k) => { if (caps[k] !== undefined) pick[k] = caps[k]; });
+        ['width', 'height', 'frameRate', 'zoom', 'facingMode', 'torch', 'exposureCompensation', 'exposureMode'].forEach((k) => { if (caps[k] !== undefined) pick[k] = caps[k]; });
         lines.push(`capabilities: ${JSON.stringify(pick)}`);
       }
     } catch (_) { /* 무시 */ }
   } else {
     lines.push('(꺼짐)');
   }
+  lines.push(`밝기: ${evText(state.ev)} EV · ${state.hwExposure ? `하드웨어 노출 보정 ${state.hwExposure.min}~${state.hwExposure.max}` : `소프트웨어 보정 ×${swGain().toFixed(2)} (녹화 반영: ${canvasFilterSupported() ? '예' : '아니오'})`}`);
+  lines.push(`QR 인식: ${settings.qr ? (qr.failed ? '워커 실패' : '켜짐') : '꺼짐'}`);
   lines.push('');
   lines.push(`녹화 형식: ${pickMime() || '(MediaRecorder 없음)'}`);
   lines.push(`공유(파일): ${!!(navigator.canShare && navigator.canShare({ files: [new File([''], 'a.jpg', { type: 'image/jpeg' })] }))}`);
@@ -1426,6 +1597,245 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+// ---------------------------------------------------------------- QR 코드
+//
+// iOS Safari 에는 BarcodeDetector 가 없어서 jsQR(vendor/jsQR.min.js)을 워커에서 돌린다.
+// 사진 모드에서 1초에 4번 정도, 화면에 보이는 영역을 작게 줄여서 검사한다.
+
+const QR_INTERVAL = 250;
+const QR_SIZE = 720;      // 검사용 이미지 긴 변
+const QR_HOLD = 1800;     // 마지막으로 보인 뒤 이 시간 동안은 버튼을 유지
+
+const qr = {
+  worker: null,
+  failed: false,
+  busy: false,
+  sentAt: 0,
+  timer: null,
+  canvas: null,
+  id: 0,
+  current: null,
+  lastSeen: 0,
+  openData: null,
+};
+
+function qrWorker() {
+  if (qr.worker || qr.failed) return qr.worker;
+  try {
+    const v = window.BUILD && !window.BUILD.startsWith('__') ? `?v=${window.BUILD}` : '';
+    qr.worker = new Worker(`qr-worker.js${v}`);
+    qr.worker.onmessage = onQrResult;
+    qr.worker.onerror = () => {
+      qr.failed = true;
+      qr.worker = null;
+      qr.busy = false;
+    };
+  } catch (_) {
+    qr.failed = true;
+  }
+  return qr.worker;
+}
+
+function qrActive() {
+  return settings.qr
+    && state.mode === 'photo'
+    && !state.recorder
+    && !document.hidden
+    && state.stream
+    && els.video.videoWidth
+    && els.settings.hidden && els.gallery.hidden && els.viewer.hidden && els.qrSheet.hidden;
+}
+
+function scheduleQrScan() {
+  clearTimeout(qr.timer);
+  qr.timer = setTimeout(qrTick, QR_INTERVAL);
+}
+
+function qrTick() {
+  try {
+    if (!qrActive()) {
+      if (!settings.qr || state.mode !== 'photo') hideQrChip();
+      return;
+    }
+    // 오랫동안 안 보이면 버튼 숨김
+    if (qr.current && Date.now() - qr.lastSeen > QR_HOLD) hideQrChip();
+    if (qr.busy && Date.now() - qr.sentAt < 3000) return;
+    const worker = qrWorker();
+    if (!worker) return;
+
+    const v = els.video;
+    const r = cropRect();
+    const scale = Math.min(1, QR_SIZE / Math.max(r.cw, r.ch));
+    const w = Math.max(1, Math.round(r.cw * scale));
+    const h = Math.max(1, Math.round(r.ch * scale));
+    if (!qr.canvas) qr.canvas = document.createElement('canvas');
+    const c = qr.canvas;
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(v, r.sx, r.sy, r.cw, r.ch, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h);
+    qr.busy = true;
+    qr.sentAt = Date.now();
+    qr.id += 1;
+    worker.postMessage({ id: qr.id, width: w, height: h, buffer: img.data.buffer }, [img.data.buffer]);
+  } catch (_) {
+    qr.busy = false;
+  } finally {
+    scheduleQrScan();
+  }
+}
+
+function onQrResult(e) {
+  qr.busy = false;
+  const { id, data } = e.data || {};
+  if (id !== qr.id || !data || !qrActive()) return;
+  qr.lastSeen = Date.now();
+  if (qr.current === data) return;
+  qr.current = data;
+  showQrChip(data);
+}
+
+/** QR 내용을 알아보기 쉽게 정리한다 */
+function parseQr(data) {
+  const text = String(data).trim();
+  if (/^https?:\/\//i.test(text)) {
+    let host = text;
+    try { host = new URL(text).host.replace(/^www\./, ''); } catch (_) { /* 무시 */ }
+    return { kind: 'url', label: host, title: '웹사이트', url: text };
+  }
+  if (/^WIFI:/i.test(text)) {
+    const field = (k) => {
+      const m = text.match(new RegExp(`[:;]${k}:((?:\\\\.|[^;])*)`, 'i'));
+      return m ? m[1].replace(/\\(.)/g, '$1') : '';
+    };
+    const ssid = field('S');
+    const password = field('P');
+    const t = field('T');
+    const security = !t || /^nopass$/i.test(t) ? (password ? 'WPA' : '없음') : t;
+    return { kind: 'wifi', label: `Wi-Fi “${ssid}”`, title: 'Wi-Fi', ssid, password, security };
+  }
+  if (/^mailto:/i.test(text)) {
+    return { kind: 'mail', label: text.slice(7).split('?')[0], title: '이메일', url: text };
+  }
+  if (/^tel:/i.test(text)) {
+    return { kind: 'tel', label: text.slice(4), title: '전화', url: text };
+  }
+  if (/^smsto?:/i.test(text)) {
+    const num = text.replace(/^smsto?:/i, '').split(':')[0];
+    return { kind: 'sms', label: `문자 ${num}`, title: '문자', url: `sms:${num}` };
+  }
+  if (/^BEGIN:VCARD/i.test(text)) {
+    const fn = (text.match(/^FN[^:]*:(.*)$/im) || [])[1] || '';
+    return { kind: 'vcard', label: fn ? `연락처 ${fn}` : '연락처', title: '연락처' };
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || /^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(text)) {
+    const url = /^[a-z][a-z0-9+.-]*:/i.test(text) ? text : `https://${text}`;
+    return { kind: 'url', label: text, title: '링크', url };
+  }
+  return { kind: 'text', label: text.replace(/\s+/g, ' '), title: '텍스트' };
+}
+
+function positionQrChip() {
+  // 줌 버튼 바로 위에 띄운다 (세로 화면). 가로 화면은 CSS 에서 위치를 정한다.
+  const app = els.app.getBoundingClientRect();
+  const zb = els.zoombar.getBoundingClientRect();
+  if (zb.height) els.qrChip.style.bottom = `${Math.max(16, app.bottom - zb.top + 10)}px`;
+}
+
+function showQrChip(data) {
+  const info = parseQr(data);
+  els.qrText.textContent = info.label;
+  els.qrChip.querySelector('.qr-kind').textContent = info.kind === 'wifi' ? 'Wi-Fi' : 'QR';
+  els.qrChip.dataset.payload = data;
+  positionQrChip();
+  // 새로 뜰 때마다 애니메이션
+  els.qrChip.hidden = true;
+  void els.qrChip.offsetWidth;
+  els.qrChip.hidden = false;
+  try { if (navigator.vibrate) navigator.vibrate(15); } catch (_) { /* 무시 */ }
+}
+
+function hideQrChip() {
+  qr.current = null;
+  els.qrChip.hidden = true;
+}
+
+async function copyText(text, btn, doneLabel) {
+  const original = btn.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = doneLabel || '복사했습니다';
+  } catch (_) {
+    btn.textContent = '복사 실패 (길게 눌러 직접 복사하세요)';
+  }
+  setTimeout(() => { btn.textContent = original; }, 1800);
+}
+
+function qrButton(label, cls, onClick) {
+  const b = document.createElement('button');
+  b.className = cls;
+  b.textContent = label;
+  b.addEventListener('click', () => onClick(b));
+  els.qrActions.appendChild(b);
+  return b;
+}
+
+function openQrSheet(data) {
+  const info = parseQr(data);
+  els.qrTitle.textContent = info.title;
+  els.qrFields.innerHTML = '';
+  els.qrActions.innerHTML = '';
+  els.qrRaw.textContent = data;
+  els.qrRaw.hidden = false;
+
+  const addField = (k, v) => {
+    const dt = document.createElement('dt');
+    dt.textContent = k;
+    const dd = document.createElement('dd');
+    dd.textContent = v;
+    els.qrFields.append(dt, dd);
+  };
+
+  if (info.kind === 'wifi') {
+    els.qrRaw.hidden = true;
+    addField('네트워크 이름', info.ssid || '(없음)');
+    addField('비밀번호', info.password || '(없음)');
+    addField('보안', info.security);
+    if (info.password) qrButton('비밀번호 복사', 'primary', (b) => copyText(info.password, b));
+    const p = document.createElement('p');
+    p.className = 'muted small';
+    p.textContent = '웹페이지는 Wi-Fi에 직접 연결할 수 없습니다. 비밀번호를 복사한 뒤 설정 → Wi-Fi에서 네트워크를 고르고 붙여 넣으세요.';
+    els.qrActions.appendChild(p);
+  } else if (info.url) {
+    const openLabel = { url: '열기', mail: '메일 쓰기', tel: '전화 걸기', sms: '문자 보내기' }[info.kind] || '열기';
+    qrButton(openLabel, 'primary', () => {
+      if (info.kind === 'url') {
+        const w = window.open(info.url, '_blank', 'noopener');
+        if (!w) location.href = info.url;
+      } else {
+        location.href = info.url;
+      }
+    });
+    qrButton('복사', 'secondary', (b) => copyText(data, b));
+  } else {
+    qrButton('복사', 'primary', (b) => copyText(data, b));
+  }
+  if (navigator.share) {
+    qrButton('공유', 'secondary', () => {
+      navigator.share(info.url ? { url: info.url } : { text: data }).catch(() => {});
+    });
+  }
+  openSheet(els.qrSheet);
+}
+
+els.qrChip.addEventListener('click', () => {
+  const data = els.qrChip.dataset.payload;
+  if (data) openQrSheet(data);
+});
+
+window.addEventListener('resize', () => { if (!els.qrChip.hidden) positionQrChip(); });
+
 // ---------------------------------------------------------------- 권한 안내
 
 const TIP_KEY = 'rearcam.permissionTipDismissed';
@@ -1477,3 +1887,4 @@ syncSettingsForm();
 renderZoomBar();
 loadItems();
 startCamera();
+scheduleQrScan();
