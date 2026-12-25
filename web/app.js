@@ -1740,7 +1740,11 @@ function positionQrChip() {
   // 줌 버튼 바로 위에 띄운다 (세로 화면). 가로 화면은 CSS 에서 위치를 정한다.
   const app = els.app.getBoundingClientRect();
   const zb = els.zoombar.getBoundingClientRect();
-  if (zb.height) els.qrChip.style.bottom = `${Math.max(16, app.bottom - zb.top + 10)}px`;
+  let top = zb.height ? zb.top : app.bottom - 16;
+  // 번역 자막이 떠 있으면 그 위로
+  const panel = document.getElementById('tr-panel');
+  if (panel && !panel.hidden) top = Math.min(top, panel.getBoundingClientRect().top);
+  els.qrChip.style.bottom = `${Math.max(16, app.bottom - top + 10)}px`;
 }
 
 function showQrChip(data) {
