@@ -608,3 +608,56 @@ body.recording #shutter-inner { width: 30px; height: 30px; border-radius: 6px; }
   #qr-chip { bottom: 18px !important; left: 40%; }
   #ev { top: 12px; }
 }
+
+/* 일본어 실시간 번역 */
+#btn-translate { margin-left: 6px; white-space: nowrap; }
+#btn-translate.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #000;
+}
+#tr-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.tr-box {
+  position: absolute;
+  pointer-events: auto;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(250, 250, 247, 0.92);
+  color: #111;
+  font-weight: 600;
+  line-height: 1.15;
+  text-align: left;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  transition: left 0.25s ease, top 0.25s ease, width 0.25s ease;
+  animation: tr-in 0.2s ease-out;
+}
+@keyframes tr-in { from { opacity: 0; } to { opacity: 1; } }
+#tr-status {
+  position: absolute;
+  left: 50%;
+  top: calc(env(safe-area-inset-top) + 92px);
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 13px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+#tr-status[hidden] { display: none; }
+@media (orientation: landscape) and (max-height: 600px) {
+  #tr-status { top: 46px; }
+}
