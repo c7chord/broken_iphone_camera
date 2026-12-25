@@ -627,7 +627,6 @@ body.recording #shutter-inner { width: 30px; height: 30px; border-radius: 6px; }
   -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
-  gap: 1px;
   border-radius: 14px;
   background: rgba(20, 20, 20, 0.78);
   -webkit-backdrop-filter: blur(12px);
@@ -636,19 +635,62 @@ body.recording #shutter-inner { width: 30px; height: 30px; border-radius: 6px; }
   animation: tr-in 0.2s ease-out;
 }
 #tr-panel[hidden] { display: none; }
+.tr-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px 7px 14px;
+  background: rgba(20, 20, 20, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.6);
+}
+.tr-clear {
+  padding: 3px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.tr-clear:active { background: rgba(255, 255, 255, 0.1); }
+.tr-list { display: flex; flex-direction: column; }
 .tr-item {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  animation: tr-in 0.2s ease-out;
+}
+.tr-item:last-child { border-bottom: none; }
+.tr-body {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
-  width: 100%;
-  padding: 9px 14px;
+  padding: 9px 4px 9px 14px;
   text-align: left;
   color: #fff;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
-.tr-item:last-child { border-bottom: none; }
-.tr-item:active { background: rgba(255, 255, 255, 0.08); }
+.tr-body:active { background: rgba(255, 255, 255, 0.08); }
+.tr-x {
+  flex: none;
+  width: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.55);
+}
+.tr-x svg {
+  padding: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  box-sizing: content-box;
+}
+.tr-x:active svg { background: rgba(255, 255, 255, 0.3); color: #fff; }
 .tr-src {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.6);

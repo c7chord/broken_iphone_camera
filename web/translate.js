@@ -14,8 +14,8 @@ const TR = {
   TESS_URL: 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js',
   OCR_SIZE: 1280,      // 인식용 이미지 긴 변 (작게 하면 빠르지만 작은 글씨를 놓침)
   INTERVAL: 600,       // 인식이 끝난 뒤 다음 인식까지 쉬는 시간
-  KEEP: 3000,          // 다음 결과에서 안 보이면 이 시간 뒤 자막에서 지운다
-  MAX_ITEMS: 6,        // 자막 상자에 보여줄 최대 줄 수
+  MAX_ITEMS: 30,       // 자막 상자에 쌓아 둘 최대 줄 수 (넘으면 오래된 것부터)
+  DISMISS_HOLD: 4000,  // X 로 지운 문구는 화면에서 사라진 뒤 이 시간이 지나야 다시 뜬다
   MIN_CONF: 65,        // 이보다 자신 없는 단어는 버린다 (화살표 같은 기호가 가나로 잘못 읽히는 것 방지)
 };
 
@@ -26,7 +26,8 @@ const tr = {
   timer: null,
   canvas: null,
   cache: new Map(),       // `${lang}|${원문}` → 번역문 (또는 Promise)
-  items: [],              // 자막 줄 { key, src, out, x, y, vertical, seen }
+  items: [],              // 자막 줄 { id, src, out, norm, vertical, seen } (최신이 앞)
+  dismissed: [],          // X 로 지운 문구 { norm, seen }
   failNotified: false,
   lastFound: 0,
   lastSig: '',
@@ -68,7 +69,7 @@ trEls.set.addEventListener('change', () => setTranslate(trEls.set.checked));
 trEls.lang.addEventListener('change', () => {
   settings.trLang = trEls.lang.value;
   saveSettings();
-  clearItems();
+  retranslateItems();
 });
 
 function setTrStatus(text) {
@@ -152,7 +153,6 @@ function scheduleTranslate(delay) {
 async function translateTick() {
   if (!tr.running) return;
   if (!translateActive()) {
-    if (state.recorder) clearItems();
     scheduleTranslate(400);
     return;
   }
@@ -169,11 +169,6 @@ async function translateTick() {
 
   try {
     const frame = grabFrame();
-    if (frame && frame.sig !== tr.lastSig) {
-      // 확대/비율이 바뀌면 이전 상자 위치는 틀리므로 지운다
-      tr.lastSig = frame.sig;
-      clearItems();
-    }
     if (frame) {
       const { data } = await worker.recognize(frame.canvas, {}, { blocks: true, text: false });
       // 인식하는 동안 확대/비율이 바뀌었으면 이 결과는 버린다
@@ -300,26 +295,75 @@ function translateText(text) {
 }
 
 // ---------------------------------------------------------------- 자막 상자
+//
+// 한 번 인식한 문구는 X 를 누르기 전까지 남는다 (최신이 위).
+// 같은 문구가 조금 다르게 읽혀도(앞부분이 잘림, 한두 글자 오인식) 한 줄로 합친다.
 
-/** 일본어 읽는 순서: 위에서 아래로, 같은 높이면 오른쪽(세로쓰기 첫 줄)부터 */
-function readingOrder(a, b) {
-  const rowA = Math.round(a.y * 8);
-  const rowB = Math.round(b.y * 8);
-  if (rowA !== rowB) return rowA - rowB;
-  if (a.vertical || b.vertical) return (b.x + b.w) - (a.x + a.w);
-  return a.x - b.x;
+/** 비교용: 공백·문장부호를 빼고 전각 영숫자를 반각으로 */
+function normJa(text) {
+  return String(text)
+    .normalize('NFKC')
+    .replace(/[\s\u3000、。，．,.・:：;；!！?？「」『』（）()［］\[\]【】〈〉《》"'“”‘’…~〜ー－\-_/／|｜→←↑↓]/g, '')
+    .toLowerCase();
 }
+
+function bigrams(s) {
+  const out = new Map();
+  for (let i = 0; i < s.length - 1; i++) {
+    const g = s.slice(i, i + 2);
+    out.set(g, (out.get(g) || 0) + 1);
+  }
+  return out;
+}
+
+/** 두 문구가 같은 글인지: 한쪽이 다른 쪽을 품거나, 글자 쌍이 70% 이상 겹치면 같다고 본다 */
+function sameText(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const short = a.length <= b.length ? a : b;
+  const long = a.length <= b.length ? b : a;
+  if (short.length >= 2 && long.includes(short)) return true;
+  if (short.length < 3) return false;
+  const ga = bigrams(a);
+  const gb = bigrams(b);
+  let common = 0;
+  for (const [g, n] of ga) common += Math.min(n, gb.get(g) || 0);
+  const total = Math.max(1, a.length - 1 + b.length - 1);
+  return (2 * common) / total >= 0.7;
+}
+
+let trSeq = 0;
 
 async function showParagraphs(found) {
   const now = Date.now();
   if (found.length) {
     tr.lastFound = now;
     setTrStatus('');
-  } else if (now - tr.lastFound > 3000) {
+  } else if (now - tr.lastFound > 3000 && !tr.items.length) {
     setTrStatus('일본어를 찾는 중…');
   }
 
-  const results = await Promise.all(found.map(async (p) => {
+  // 사용자가 지운 문구: 계속 화면에 보이는 동안은 다시 띄우지 않는다
+  const fresh = [];
+  for (const p of found) {
+    const n = normJa(p.text);
+    if (!n) continue;
+    const gone = tr.dismissed.find((d) => sameText(d.norm, n));
+    if (gone) {
+      gone.seen = now;
+      continue;
+    }
+    // 한 프레임 안에서도 겹치는 문단은 긴 것만
+    const dup = fresh.find((f) => sameText(f.norm, n));
+    if (dup) {
+      if (n.length > dup.norm.length) Object.assign(dup, p, { norm: n });
+      continue;
+    }
+    fresh.push({ ...p, norm: n });
+  }
+  tr.dismissed = tr.dismissed.filter((d) => now - d.seen < TR.DISMISS_HOLD);
+
+  const results = await Promise.all(fresh.map(async (p) => {
     try {
       return { ...p, translated: await translateText(p.text) };
     } catch (_) {
@@ -328,7 +372,7 @@ async function showParagraphs(found) {
   }));
   if (!tr.running || !translateActive()) return;
 
-  if (found.length && results.every((r) => r.translated === null)) {
+  if (fresh.length && results.every((r) => r.translated === null)) {
     if (!tr.failNotified) {
       tr.failNotified = true;
       showToast('번역 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.');
@@ -340,46 +384,98 @@ async function showParagraphs(found) {
 
   for (const r of results) {
     if (!r.translated) continue;
-    let item = tr.items.find((it) => it.key === r.text);
-    if (!item) {
-      item = { key: r.text };
-      tr.items.push(item);
+    // 같은 글로 보이는 줄을 모두 찾아 하나로 합친다
+    const same = tr.items.filter((it) => sameText(it.norm, r.norm));
+    if (same.length) {
+      const keep = same[0];
+      // 더 길게(덜 잘리게) 읽혔으면 그쪽으로 바꾼다
+      const longest = same.reduce((a, b) => (b.norm.length > a.norm.length ? b : a), keep);
+      if (r.norm.length > longest.norm.length) {
+        Object.assign(keep, { src: r.text, out: r.translated, norm: r.norm, vertical: r.vertical });
+      } else if (longest !== keep) {
+        Object.assign(keep, { src: longest.src, out: longest.out, norm: longest.norm, vertical: longest.vertical });
+      }
+      keep.seen = now;
+      tr.items = tr.items.filter((it) => it === keep || !same.includes(it));
+    } else {
+      tr.items.unshift({
+        id: ++trSeq, src: r.text, out: r.translated, norm: r.norm, vertical: r.vertical, seen: now,
+      });
     }
-    Object.assign(item, { src: r.text, out: r.translated, x: r.x, y: r.y, w: r.w, vertical: r.vertical, seen: now });
   }
-  // 오래 안 보인 줄은 지운다 (조금 흔들려도 깜빡이지 않게 잠시 유지)
-  tr.items = tr.items.filter((it) => now - it.seen < TR.KEEP);
+  if (tr.items.length > TR.MAX_ITEMS) tr.items.length = TR.MAX_ITEMS;
+  renderPanel();
+}
+
+function dismissItem(id) {
+  const it = tr.items.find((x) => x.id === id);
+  if (!it) return;
+  tr.dismissed.push({ norm: it.norm, seen: Date.now() });
+  tr.items = tr.items.filter((x) => x !== it);
   renderPanel();
 }
 
 function renderPanel() {
-  const items = [...tr.items].sort(readingOrder).slice(0, TR.MAX_ITEMS);
   const panel = trEls.panel;
+  const items = tr.items;
   if (!items.length) {
     panel.hidden = true;
     panel.innerHTML = '';
     if (!els.qrChip.hidden) positionQrChip();
     return;
   }
-  // 이미 있는 줄은 다시 쓴다 (깜빡임 방지)
-  const existing = new Map([...panel.children].map((el) => [el.dataset.key, el]));
+  const list = panel.querySelector('.tr-list') || (() => {
+    panel.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'tr-head';
+    const count = document.createElement('span');
+    count.className = 'tr-count';
+    const all = document.createElement('button');
+    all.className = 'tr-clear';
+    all.textContent = '모두 지우기';
+    all.addEventListener('click', () => {
+      const now = Date.now();
+      for (const it of tr.items) tr.dismissed.push({ norm: it.norm, seen: now });
+      clearItems();
+    });
+    head.append(count, all);
+    const l = document.createElement('div');
+    l.className = 'tr-list';
+    panel.append(head, l);
+    return l;
+  })();
+  panel.querySelector('.tr-count').textContent = `번역 ${items.length}개`;
+
+  // 이미 있는 줄은 다시 쓴다 (깜빡임·스크롤 튐 방지)
+  const existing = new Map([...list.children].map((el) => [el.dataset.id, el]));
   const frag = document.createDocumentFragment();
   for (const it of items) {
-    let el = existing.get(it.key);
+    let el = existing.get(String(it.id));
     if (!el) {
-      el = document.createElement('button');
+      el = document.createElement('div');
       el.className = 'tr-item';
-      el.dataset.key = it.key;
+      el.dataset.id = String(it.id);
+      const body = document.createElement('button');
+      body.className = 'tr-body';
       const src = document.createElement('span');
       src.className = 'tr-src';
       src.lang = 'ja';
       const out = document.createElement('span');
       out.className = 'tr-out';
-      el.append(src, out);
-      el.addEventListener('click', () => {
-        const cur = tr.items.find((x) => x.key === el.dataset.key);
+      body.append(src, out);
+      body.addEventListener('click', () => {
+        const cur = tr.items.find((x) => x.id === it.id);
         if (cur) openTranslationSheet(cur.src, cur.out);
       });
+      const x = document.createElement('button');
+      x.className = 'tr-x';
+      x.setAttribute('aria-label', '이 번역 지우기');
+      x.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>';
+      x.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dismissItem(it.id);
+      });
+      el.append(body, x);
     }
     el.classList.toggle('vertical', !!it.vertical);
     el.querySelector('.tr-src').textContent = it.src.replace(/\n/g, ' ');
@@ -388,8 +484,8 @@ function renderPanel() {
     out.lang = settings.trLang;
     frag.appendChild(el);
   }
-  panel.innerHTML = '';
-  panel.appendChild(frag);
+  list.innerHTML = '';
+  list.appendChild(frag);
   panel.hidden = false;
   positionTrPanel();
 }
@@ -405,6 +501,16 @@ function positionTrPanel() {
 function clearItems() {
   tr.items = [];
   renderPanel();
+}
+
+/** 번역 언어를 바꾸면 남아 있는 줄을 새 언어로 다시 번역 */
+function retranslateItems() {
+  for (const it of tr.items) {
+    translateText(it.src).then((out) => {
+      it.out = out;
+      renderPanel();
+    }, () => {});
+  }
 }
 
 // ---------------------------------------------------------------- 원문/번역 보기
