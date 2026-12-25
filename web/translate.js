@@ -31,11 +31,14 @@ const tr = {
   failNotified: false,
   lastFound: 0,
   lastSig: '',
+  pass: 'v',
+  seen: { h: [], v: [] },  // 가로/세로 인식의 마지막 결과 (테두리용)
 };
 
 const trEls = {
   btn: document.getElementById('btn-translate'),
   panel: document.getElementById('tr-panel'),
+  layer: document.getElementById('tr-layer'),
   status: document.getElementById('tr-status'),
   set: document.getElementById('set-translate'),
   lang: document.getElementById('set-tr-lang'),
@@ -111,7 +114,7 @@ function ocrWorker() {
     });
     await worker.setParameters({
       preserve_interword_spaces: '1',
-      tessedit_pageseg_mode: '3', // 자동 배치 분석: 세로쓰기 줄을 찾으려면 필요
+      tessedit_pageseg_mode: '11',
     });
     tr.worker = worker;
     return worker;
@@ -141,6 +144,8 @@ function stopTranslateLoop() {
   tr.running = false;
   clearTimeout(tr.timer);
   clearItems();
+  tr.seen = { h: [], v: [] };
+  drawOutlines([]);
   setTrStatus('');
 }
 
@@ -153,6 +158,7 @@ function scheduleTranslate(delay) {
 async function translateTick() {
   if (!tr.running) return;
   if (!translateActive()) {
+    drawOutlines([]);
     scheduleTranslate(400);
     return;
   }
@@ -170,17 +176,40 @@ async function translateTick() {
   try {
     const frame = grabFrame();
     if (frame) {
+      if (frame.sig !== tr.lastSig) {
+        // 확대/비율이 바뀌면 지난 테두리 위치는 틀린다
+        tr.lastSig = frame.sig;
+        tr.seen = { h: [], v: [] };
+      }
+      // 가로 인식(PSM 11: 흩어진 글자)과 세로 인식(PSM 3: 자동 배치 분석)을 번갈아 돌린다.
+      // 한 번에 같이 돌리면 가로 글자가 세로로 잘못 읽히거나 쪼개진다.
+      const pass = tr.pass = tr.pass === 'h' ? 'v' : 'h';
+      await worker.setParameters({ tessedit_pageseg_mode: pass === 'h' ? '11' : '3' });
       const { data } = await worker.recognize(frame.canvas, {}, { blocks: true, text: false });
       // 인식하는 동안 확대/비율이 바뀌었으면 이 결과는 버린다
       if (tr.running && translateActive() && cropSig() === frame.sig) {
-        const found = extractParagraphs(data, frame);
-        await showParagraphs(found);
+        // 가로 인식에서는 가로 글줄만, 세로 인식에서는 세로로 긴 글줄만 받는다
+        const found = extractParagraphs(data, frame).filter((p) => (pass === 'v') === p.vertical);
+        tr.seen[pass] = pass === 'v'
+          ? found.filter((v) => !tr.seen.h.some((h) => overlap(v, h) > 0.3))
+          : found;
+        const all = [...tr.seen.h, ...tr.seen.v];
+        drawOutlines(all);
+        await showParagraphs(tr.seen[pass], all.length);
       }
     }
   } catch (err) {
     console.warn('번역 인식 오류', err);
   }
   scheduleTranslate(TR.INTERVAL);
+}
+
+/** 두 영역이 겹치는 정도 (작은 쪽 넓이 대비) */
+function overlap(a, b) {
+  const x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  const small = Math.min(a.w * a.h, b.w * b.h) || 1;
+  return (x * y) / small;
 }
 
 function cropSig() {
@@ -214,8 +243,19 @@ const KANA = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/;
 const CJ = '\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef';
 const CJK_GAP = new RegExp(`([${CJ}])\\s+|\\s+(?=[${CJ}])`, 'g'); // 구형 Safari 를 위해 lookbehind 없이
 
+// 영어(로마자) 단어는 인식 대상에서 뺀다. 숫자는 일본어 문장 안에서 의미가 있으므로 남긴다.
+const LATIN = /[A-Za-z\uff21-\uff3a\uff41-\uff5a]/;
+
+function isEnglishWord(text) {
+  return LATIN.test(text) && !JA_CHAR.test(text);
+}
+
+function keptWords(line) {
+  return (line.words || []).filter((w) => w.confidence >= TR.MIN_CONF && w.text.trim() && !isEnglishWord(w.text));
+}
+
 function cleanLine(line) {
-  const words = (line.words || []).filter((w) => w.confidence >= TR.MIN_CONF && w.text.trim());
+  const words = keptWords(line);
   const text = words.length ? words.map((w) => w.text.trim()).join(' ') : '';
   return text.replace(CJK_GAP, '$1').trim();
 }
@@ -236,7 +276,14 @@ function extractParagraphs(data, frame) {
       if (!ja) continue;
       if (!KANA.test(chars) && ja < 2) continue;
       if (ja / chars.length < 0.4) continue;
-      const b = p.bbox;
+      // 테두리는 남긴 단어(일본어)만 감싸도록: 영어 부분은 빼고 범위를 다시 잡는다
+      const kept = (p.lines || []).flatMap(keptWords);
+      const b = kept.length ? kept.reduce((acc, w) => ({
+        x0: Math.min(acc.x0, w.bbox.x0),
+        y0: Math.min(acc.y0, w.bbox.y0),
+        x1: Math.max(acc.x1, w.bbox.x1),
+        y1: Math.max(acc.y1, w.bbox.y1),
+      }), { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }) : p.bbox;
       const vertical = (p.lines || []).length > 0
         && (p.lines || []).every((l) => (l.bbox.y1 - l.bbox.y0) > (l.bbox.x1 - l.bbox.x0) * 1.5);
       const heights = (p.lines || []).map((l) => l.bbox.y1 - l.bbox.y0).sort((a, c) => a - c);
@@ -294,6 +341,33 @@ function translateText(text) {
   return p;
 }
 
+// ---------------------------------------------------------------- 인식 테두리
+//
+// 지금 화면에서 인식된 일본어 문단에 테두리만 그린다 (번역문은 자막 상자에).
+// 다음 인식에서 안 보이면 사라진다.
+
+function drawOutlines(found) {
+  const layer = trEls.layer;
+  const W = els.stage.clientWidth;
+  const H = els.stage.clientHeight;
+  const old = [...layer.children];
+  found.forEach((p, i) => {
+    let el = old[i];
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'tr-outline';
+      layer.appendChild(el);
+    }
+    const pad = 4;
+    const x = p.x * W - pad;
+    const y = p.y * H - pad;
+    el.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+    el.style.width = `${Math.round(p.w * W + pad * 2)}px`;
+    el.style.height = `${Math.round(p.h * H + pad * 2)}px`;
+  });
+  for (let i = found.length; i < old.length; i++) old[i].remove();
+}
+
 // ---------------------------------------------------------------- 자막 상자
 //
 // 한 번 인식한 문구는 X 를 누르기 전까지 남는다 (최신이 위).
@@ -334,9 +408,9 @@ function sameText(a, b) {
 
 let trSeq = 0;
 
-async function showParagraphs(found) {
+async function showParagraphs(found, visibleCount = found.length) {
   const now = Date.now();
-  if (found.length) {
+  if (visibleCount) {
     tr.lastFound = now;
     setTrStatus('');
   } else if (now - tr.lastFound > 3000 && !tr.items.length) {
