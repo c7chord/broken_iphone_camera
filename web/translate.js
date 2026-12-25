@@ -1,11 +1,11 @@
 'use strict';
 
 /*
- * 일본어 실시간 번역 (구글 렌즈처럼 글자 위에 번역문을 덮어씀)
+ * 일본어 실시간 번역 (화면 아래 자막 상자에 원문/번역을 보여줌)
  *
- * 1. 화면에 보이는 영역을 1초에 한 번쯤 작게 떠서 Tesseract.js(jpn)로 글자를 찾는다. ← 폰 안에서
+ * 1. 화면에 보이는 영역을 1초에 한 번쯤 작게 떠서 Tesseract.js(jpn + jpn_vert)로 가로·세로 글자를 찾는다. ← 폰 안에서
  * 2. 일본어가 들어 있는 문단만 구글 번역(무료 주소)으로 보낸다.           ← 문장만 전송
- * 3. 문단 자리에 번역문 상자를 얹는다. 상자를 누르면 원문/번역 전체와 복사 버튼.
+ * 3. 화면 아래 자막 상자에 읽는 순서대로 원문 → 번역을 나열한다. 줄을 누르면 전체 보기·복사.
  *
  * app.js 의 전역(els, state, settings, cropRect, saveSettings, showToast ...)을 그대로 쓴다.
  */
@@ -14,7 +14,8 @@ const TR = {
   TESS_URL: 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js',
   OCR_SIZE: 1280,      // 인식용 이미지 긴 변 (작게 하면 빠르지만 작은 글씨를 놓침)
   INTERVAL: 600,       // 인식이 끝난 뒤 다음 인식까지 쉬는 시간
-  KEEP: 2500,          // 다음 결과에서 안 보이면 이 시간 뒤 상자를 지운다
+  KEEP: 3000,          // 다음 결과에서 안 보이면 이 시간 뒤 자막에서 지운다
+  MAX_ITEMS: 6,        // 자막 상자에 보여줄 최대 줄 수
   MIN_CONF: 65,        // 이보다 자신 없는 단어는 버린다 (화살표 같은 기호가 가나로 잘못 읽히는 것 방지)
 };
 
@@ -25,7 +26,7 @@ const tr = {
   timer: null,
   canvas: null,
   cache: new Map(),       // `${lang}|${원문}` → 번역문 (또는 Promise)
-  boxes: [],              // 화면에 떠 있는 상자 { el, key, seen }
+  items: [],              // 자막 줄 { key, src, out, x, y, vertical, seen }
   failNotified: false,
   lastFound: 0,
   lastSig: '',
@@ -33,7 +34,7 @@ const tr = {
 
 const trEls = {
   btn: document.getElementById('btn-translate'),
-  layer: document.getElementById('tr-layer'),
+  panel: document.getElementById('tr-panel'),
   status: document.getElementById('tr-status'),
   set: document.getElementById('set-translate'),
   lang: document.getElementById('set-tr-lang'),
@@ -67,7 +68,7 @@ trEls.set.addEventListener('change', () => setTranslate(trEls.set.checked));
 trEls.lang.addEventListener('change', () => {
   settings.trLang = trEls.lang.value;
   saveSettings();
-  clearBoxes();
+  clearItems();
 });
 
 function setTrStatus(text) {
@@ -96,9 +97,10 @@ function ocrWorker() {
   if (tr.worker) return Promise.resolve(tr.worker);
   if (tr.loading) return tr.loading;
   tr.loading = (async () => {
-    setTrStatus('번역 준비 중… (처음 한 번 약 5MB 내려받기)');
+    setTrStatus('번역 준비 중… (처음 한 번 약 7MB 내려받기)');
     if (!window.Tesseract) await loadScript(TR.TESS_URL);
-    const worker = await window.Tesseract.createWorker('jpn', 1, {
+    // jpn = 가로쓰기, jpn_vert = 세로쓰기. 자동 배치 분석(PSM 3)이 줄 방향을 판단한다.
+    const worker = await window.Tesseract.createWorker(['jpn', 'jpn_vert'], 1, {
       logger: (m) => {
         if (!settings.translate) return;
         if (m.status && /loading|initializ/i.test(m.status) && typeof m.progress === 'number' && m.progress < 1) {
@@ -108,7 +110,7 @@ function ocrWorker() {
     });
     await worker.setParameters({
       preserve_interword_spaces: '1',
-      tessedit_pageseg_mode: '11', // 흩어진 글자(간판·메뉴)도 찾기
+      tessedit_pageseg_mode: '3', // 자동 배치 분석: 세로쓰기 줄을 찾으려면 필요
     });
     tr.worker = worker;
     return worker;
@@ -137,7 +139,7 @@ function startTranslateLoop() {
 function stopTranslateLoop() {
   tr.running = false;
   clearTimeout(tr.timer);
-  clearBoxes();
+  clearItems();
   setTrStatus('');
 }
 
@@ -150,7 +152,7 @@ function scheduleTranslate(delay) {
 async function translateTick() {
   if (!tr.running) return;
   if (!translateActive()) {
-    if (state.recorder) clearBoxes();
+    if (state.recorder) clearItems();
     scheduleTranslate(400);
     return;
   }
@@ -170,7 +172,7 @@ async function translateTick() {
     if (frame && frame.sig !== tr.lastSig) {
       // 확대/비율이 바뀌면 이전 상자 위치는 틀리므로 지운다
       tr.lastSig = frame.sig;
-      clearBoxes();
+      clearItems();
     }
     if (frame) {
       const { data } = await worker.recognize(frame.canvas, {}, { blocks: true, text: false });
@@ -240,6 +242,8 @@ function extractParagraphs(data, frame) {
       if (!KANA.test(chars) && ja < 2) continue;
       if (ja / chars.length < 0.4) continue;
       const b = p.bbox;
+      const vertical = (p.lines || []).length > 0
+        && (p.lines || []).every((l) => (l.bbox.y1 - l.bbox.y0) > (l.bbox.x1 - l.bbox.x0) * 1.5);
       const heights = (p.lines || []).map((l) => l.bbox.y1 - l.bbox.y0).sort((a, c) => a - c);
       const lineH = heights[Math.floor(heights.length / 2)] || (b.y1 - b.y0);
       out.push({
@@ -249,6 +253,7 @@ function extractParagraphs(data, frame) {
         w: (b.x1 - b.x0) / frame.w,
         h: (b.y1 - b.y0) / frame.h,
         lineH: lineH / frame.h,
+        vertical,
       });
     }
   }
@@ -294,7 +299,16 @@ function translateText(text) {
   return p;
 }
 
-// ---------------------------------------------------------------- 화면에 얹기
+// ---------------------------------------------------------------- 자막 상자
+
+/** 일본어 읽는 순서: 위에서 아래로, 같은 높이면 오른쪽(세로쓰기 첫 줄)부터 */
+function readingOrder(a, b) {
+  const rowA = Math.round(a.y * 8);
+  const rowB = Math.round(b.y * 8);
+  if (rowA !== rowB) return rowA - rowB;
+  if (a.vertical || b.vertical) return (b.x + b.w) - (a.x + a.w);
+  return a.x - b.x;
+}
 
 async function showParagraphs(found) {
   const now = Date.now();
@@ -324,71 +338,73 @@ async function showParagraphs(found) {
     tr.failNotified = false;
   }
 
-  const stage = els.stage.getBoundingClientRect();
-  const keep = [];
   for (const r of results) {
     if (!r.translated) continue;
-    // 같은 글이 이미 떠 있으면 상자를 다시 쓰고 위치만 옮긴다 (깜빡임 방지)
-    let box = tr.boxes.find((b) => b.key === r.text && !keep.includes(b));
-    if (!box) {
-      const el = document.createElement('button');
-      el.className = 'tr-box';
-      el.addEventListener('click', () => openTranslationSheet(el.dataset.src, el.dataset.out));
-      trEls.layer.appendChild(el);
-      box = { el, key: r.text };
-      tr.boxes.push(box);
+    let item = tr.items.find((it) => it.key === r.text);
+    if (!item) {
+      item = { key: r.text };
+      tr.items.push(item);
     }
-    box.seen = now;
-    keep.push(box);
-    placeBox(box.el, r, stage);
+    Object.assign(item, { src: r.text, out: r.translated, x: r.x, y: r.y, w: r.w, vertical: r.vertical, seen: now });
   }
-  // 오래 안 보인 상자 정리
-  tr.boxes = tr.boxes.filter((b) => {
-    if (keep.includes(b) || now - b.seen < TR.KEEP) return true;
-    b.el.remove();
-    return false;
-  });
+  // 오래 안 보인 줄은 지운다 (조금 흔들려도 깜빡이지 않게 잠시 유지)
+  tr.items = tr.items.filter((it) => now - it.seen < TR.KEEP);
+  renderPanel();
 }
 
-let measureCtx = null;
-
-function placeBox(el, r, stage) {
-  const W = stage.width;
-  const H = stage.height;
-  const x = r.x * W;
-  const y = r.y * H;
-  const w = Math.max(r.w * W, 24);
-  const h = Math.max(r.h * H, 14);
-  const lineH = Math.max(r.lineH * H, 12);
-
-  el.dataset.src = r.text;
-  el.dataset.out = r.translated;
-  el.textContent = r.translated;
-
-  // 글자 크기: 원래 줄 높이에 맞추되, 상자에 다 들어가도록 줄인다
-  if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
-  let size = Math.min(Math.max(lineH * 0.78, 11), 40);
-  const lines = Math.max(1, Math.round(h / lineH));
-  const family = getComputedStyle(el).fontFamily || 'sans-serif';
-  for (let i = 0; i < 12; i++) {
-    measureCtx.font = `600 ${size}px ${family}`;
-    const textW = measureCtx.measureText(r.translated).width;
-    const needLines = Math.ceil(textW / Math.max(w - 8, 10));
-    if (needLines <= lines || size <= 11) break;
-    size *= 0.88;
+function renderPanel() {
+  const items = [...tr.items].sort(readingOrder).slice(0, TR.MAX_ITEMS);
+  const panel = trEls.panel;
+  if (!items.length) {
+    panel.hidden = true;
+    panel.innerHTML = '';
+    if (!els.qrChip.hidden) positionQrChip();
+    return;
   }
-  size = Math.max(size, 11);
-
-  el.style.left = `${Math.round(x - 3)}px`;
-  el.style.top = `${Math.round(y - 2)}px`;
-  el.style.width = `${Math.round(Math.min(w + 6, W - x + 3))}px`;
-  el.style.minHeight = `${Math.round(h + 4)}px`;
-  el.style.fontSize = `${size.toFixed(1)}px`;
+  // 이미 있는 줄은 다시 쓴다 (깜빡임 방지)
+  const existing = new Map([...panel.children].map((el) => [el.dataset.key, el]));
+  const frag = document.createDocumentFragment();
+  for (const it of items) {
+    let el = existing.get(it.key);
+    if (!el) {
+      el = document.createElement('button');
+      el.className = 'tr-item';
+      el.dataset.key = it.key;
+      const src = document.createElement('span');
+      src.className = 'tr-src';
+      src.lang = 'ja';
+      const out = document.createElement('span');
+      out.className = 'tr-out';
+      el.append(src, out);
+      el.addEventListener('click', () => {
+        const cur = tr.items.find((x) => x.key === el.dataset.key);
+        if (cur) openTranslationSheet(cur.src, cur.out);
+      });
+    }
+    el.classList.toggle('vertical', !!it.vertical);
+    el.querySelector('.tr-src').textContent = it.src.replace(/\n/g, ' ');
+    const out = el.querySelector('.tr-out');
+    out.textContent = it.out.replace(/\n/g, ' ');
+    out.lang = settings.trLang;
+    frag.appendChild(el);
+  }
+  panel.innerHTML = '';
+  panel.appendChild(frag);
+  panel.hidden = false;
+  positionTrPanel();
 }
 
-function clearBoxes() {
-  for (const b of tr.boxes) b.el.remove();
-  tr.boxes = [];
+/** 자막 상자는 줌 버튼 바로 위 (가로 화면은 CSS) */
+function positionTrPanel() {
+  const app = els.app.getBoundingClientRect();
+  const zb = els.zoombar.getBoundingClientRect();
+  if (zb.height) trEls.panel.style.bottom = `${Math.max(16, app.bottom - zb.top + 10)}px`;
+  if (!els.qrChip.hidden) positionQrChip();
+}
+
+function clearItems() {
+  tr.items = [];
+  renderPanel();
 }
 
 // ---------------------------------------------------------------- 원문/번역 보기
@@ -418,5 +434,4 @@ function openTranslationSheet(src, out) {
 syncTranslateUi();
 if (settings.translate) startTranslateLoop();
 
-// 화면을 돌리거나 비율을 바꾸면 위치가 틀어지므로 지운다 (다음 인식에서 다시 뜸)
-window.addEventListener('resize', clearBoxes);
+window.addEventListener('resize', () => { if (!trEls.panel.hidden) positionTrPanel(); });
